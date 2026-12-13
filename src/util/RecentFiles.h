@@ -20,11 +20,12 @@ struct RecentEntry {
     std::string path;
     std::vector<TimeRange> segments;
     std::vector<FrameMark> frames;
+    std::vector<ExclusionRange> exclusions;
     // positionSec < 0: no playhead saved.
     double positionSec = -1.0;
     bool paused = false;
 
-    int MarkCount() const { return static_cast<int>(segments.size() + frames.size()); }
+    int MarkCount() const { return static_cast<int>(segments.size() + frames.size() + exclusions.size()); }
 };
 
 class RecentFiles {
@@ -56,7 +57,8 @@ public:
     // Replace the saved marks for `path`. An unlisted path (e.g. after Clear
     // Recents) is re-added only if there are marks to keep.
     void SetMarks(const std::string& path, const std::vector<TimeRange>& segments,
-                  const std::vector<FrameMark>& frames);
+                  const std::vector<FrameMark>& frames,
+                  const std::vector<ExclusionRange>& exclusions = {});
     // Record the playhead for `path` (no-op if it isn't listed).
     void SetPlayhead(const std::string& path, double positionSec, bool paused);
     void Clear();

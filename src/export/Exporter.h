@@ -10,7 +10,10 @@
 #include <thread>
 #include <atomic>
 #include <mutex>
+#include <utility>
 #include <vector>
+
+using TimeSpan = std::pair<double, double>;  // [first, second) in seconds
 
 class Exporter {
 public:
@@ -83,14 +86,21 @@ private:
     // if the tone-mapper is ready to use.
     bool EnsureTonemap();
 
+    // `spans`: when non-empty, the kept pieces of `range` (in order, already
+    // keyframe-snapped after the first) joined into one output; otherwise the
+    // single piece [range.startSec, range.endSec].
     bool ExportSegmentStreamCopy(const std::string& inputPath,
                                   const TimeRange& range,
-                                  const std::string& outputPath);
+                                  const std::string& outputPath,
+                                  const std::vector<TimeSpan>& spans = {});
 
+    // `gaps`: excluded spans strictly inside `range`; their frames are dropped
+    // and the rest closed up, so the cut is frame-exact.
     bool ExportSegmentGIF(const std::string& inputPath,
                           const TimeRange& range,
                           const std::string& outputPath,
-                          int gifWidth, double gifFps);
+                          int gifWidth, double gifFps,
+                          const std::vector<TimeSpan>& gaps = {});
 
     bool ExportFramePNG(const std::string& inputPath,
                         const FrameMark& frame,

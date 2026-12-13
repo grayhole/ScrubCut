@@ -123,6 +123,15 @@ const Field<FrameMark> kFrameFields[] = {
               [](FrameMark& m, const std::string& v) { ParseNum(v, m.addSeq); }},
 };
 
+const Field<ExclusionRange> kExclusionFields[] = {
+    {"start", [](const ExclusionRange& x) { return FormatNum(x.startSec); },
+              [](ExclusionRange& x, const std::string& v) { ParseNum(v, x.startSec); }},
+    {"end",   [](const ExclusionRange& x) { return FormatNum(x.endSec); },
+              [](ExclusionRange& x, const std::string& v) { ParseNum(v, x.endSec); }},
+    {"seq",   [](const ExclusionRange& x) { return FormatNum(x.addSeq); },
+              [](ExclusionRange& x, const std::string& v) { ParseNum(v, x.addSeq); }},
+};
+
 template <class T, size_t N>
 void WriteFields(std::ostream& out, const Field<T> (&fields)[N], const T& obj) {
     for (const auto& f : fields)
@@ -169,7 +178,7 @@ std::vector<RecentEntry> ReadEntries(const std::filesystem::path& path, int max)
     std::ifstream f(path);
     if (!f.is_open()) return entries;
 
-    enum class Section { None, Unknown, File, Segment, Frame } section = Section::None;
+    enum class Section { None, Unknown, File, Segment, Frame, Exclude } section = Section::None;
     std::string line;
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -186,6 +195,9 @@ std::vector<RecentEntry> ReadEntries(const std::filesystem::path& path, int max)
             } else if (name == "frame" && !entries.empty()) {
                 entries.back().frames.emplace_back();
                 section = Section::Frame;
+            } else if (name == "exclude" && !entries.empty()) {
+                entries.back().exclusions.emplace_back();
+                section = Section::Exclude;
             } else {
                 section = Section::Unknown;  // skip its keys
             }
@@ -206,6 +218,9 @@ std::vector<RecentEntry> ReadEntries(const std::filesystem::path& path, int max)
             case Section::Frame:
                 ReadField(kFrameFields, entries.back().frames.back(), key, value);
                 break;
+            case Section::Exclude:
+                ReadField(kExclusionFields, entries.back().exclusions.back(), key, value);
+                break;
             default:
                 break;
         }
@@ -223,6 +238,8 @@ std::vector<RecentEntry> ReadEntries(const std::filesystem::path& path, int max)
         }
         for (auto& m : e.frames)
             if (m.colorIndex < 0) m.colorIndex = 0;
+        for (auto& x : e.exclusions)
+            if (x.startSec > x.endSec) std::swap(x.startSec, x.endSec);
     }
     Trim(entries, max);
     return entries;
@@ -245,6 +262,10 @@ void WriteEntries(const std::filesystem::path& path, const std::vector<RecentEnt
             for (const auto& m : e.frames) {
                 out << "[frame]\n";
                 WriteFields(out, kFrameFields, m);
+            }
+            for (const auto& x : e.exclusions) {
+                out << "[exclude]\n";
+                WriteFields(out, kExclusionFields, x);
             }
         }
     }
@@ -352,16 +373,18 @@ void RecentFiles::Touch(const std::string& path) {
 }
 
 void RecentFiles::SetMarks(const std::string& path, const std::vector<TimeRange>& segments,
-                           const std::vector<FrameMark>& frames) {
-    Apply([path, segments, frames, max = m_max](std::vector<RecentEntry>& entries) {
+                           const std::vector<FrameMark>& frames,
+                           const std::vector<ExclusionRange>& exclusions) {
+    Apply([path, segments, frames, exclusions, max = m_max](std::vector<RecentEntry>& entries) {
         auto it = FindEntry(entries, path);
         if (it == entries.end()) {
-            if (segments.empty() && frames.empty()) return;
+            if (segments.empty() && frames.empty() && exclusions.empty()) return;
             TouchEntry(entries, path, max);
             it = entries.begin();
         }
         it->segments = segments;
         it->frames = frames;
+        it->exclusions = exclusions;
     });
 }
 

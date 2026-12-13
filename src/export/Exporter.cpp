@@ -32,6 +32,12 @@ static void SetCurrentThreadName(const wchar_t* name) {
 static void SetCurrentThreadName(const wchar_t*) {}
 #endif
 
+// Exclusion helpers, defined with the other export helpers below.
+static std::vector<TimeSpan> NormalizeExclusions(const std::vector<ExclusionRange>& in);
+static std::vector<TimeSpan> SubtractExclusions(double start, double end,
+                                                const std::vector<TimeSpan>& excl);
+static bool FindKeyframeAtOrAfter(Demuxer& demuxer, double sec, double& outSec);
+
 Exporter::~Exporter() {
     Cancel();
 }
@@ -117,11 +123,63 @@ void Exporter::ExportThread() {
     bool srcIsGif = (srcExtLower == ".gif");
     std::string sourceFormatExt = remuxToMp4 ? ".mp4" : srcExt;
 
+    const std::vector<TimeSpan> excl = NormalizeExclusions(m_settings.exclusions);
+
     for (int i = 0; i < static_cast<int>(m_settings.segments.size()); i++) {
         if (m_cancel) break;
 
         m_progress.currentItem = itemsDone + 1;
         const auto& seg = m_settings.segments[i];
+
+        // Cut the excluded sections out of this segment. The kept pieces are
+        // joined into one file (stream copy) or closed up frame-exactly (GIF).
+        std::vector<TimeSpan> spans = SubtractExclusions(seg.startSec, seg.endSec, excl);
+        if (!excl.empty() && !spans.empty() && spans.back().second < seg.endSec - 1e-9) {
+            // The segment ends inside an exclusion. Mark-out includes the frame
+            // shown at its time, but an exclusion starts *at* its frame, so end
+            // one frame earlier.
+            Demuxer fpsProbe;
+            if (fpsProbe.Open(m_inputPath, "export") && fpsProbe.GetVideoFrameRate() > 0.0) {
+                spans.back().second -= 1.0 / fpsProbe.GetVideoFrameRate();
+                if (spans.back().second <= spans.back().first) spans.pop_back();
+            }
+        }
+        if (!excl.empty()) {
+            if (!srcIsGif && seg.mode == ExportMode::SourceFormat && spans.size() > 1) {
+                // Stream copy resumes on a keyframe: snap each later piece's
+                // start forward to the next one (a piece with none is dropped).
+                Demuxer probe;
+                if (probe.Open(m_inputPath, "export")) {
+                    std::vector<TimeSpan> snapped;
+                    snapped.push_back(spans.front());
+                    for (size_t k = 1; k < spans.size(); ++k) {
+                        double kf = 0.0;
+                        if (FindKeyframeAtOrAfter(probe, spans[k].first, kf) && kf < spans[k].second)
+                            snapped.emplace_back(kf, spans[k].second);
+                        else
+                            LOG_WARN("Exclusion cut: no keyframe in %.3f-%.3fs; dropping that piece",
+                                     spans[k].first, spans[k].second);
+                    }
+                    spans = std::move(snapped);
+                }
+            }
+            LOG_INFO("Segment %d: %zu kept piece(s) after %zu exclusion(s)", i + 1, spans.size(),
+                     excl.size());
+        }
+        if (spans.empty()) {
+            LOG_WARN("Segment %d lies entirely inside excluded sections; nothing to export", i + 1);
+            itemsDone++;
+            continue;
+        }
+        // Range actually exported (first kept start .. last kept end), and the
+        // excluded gaps between kept pieces.
+        TimeRange eff = seg;
+        eff.startSec = spans.front().first;
+        eff.endSec = spans.back().second;
+        std::vector<TimeSpan> gaps;
+        for (size_t k = 1; k < spans.size(); ++k)
+            gaps.emplace_back(spans[k - 1].second, spans[k].first);
+        const std::vector<TimeSpan> copySpans = (spans.size() > 1) ? spans : std::vector<TimeSpan>{};
 
         bool ok = false;
         std::string outPath;
@@ -133,12 +191,12 @@ void Exporter::ExportThread() {
             LOG_INFO("Exporting segment %d/%d (GIF, source params) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
             // 0/0.0 = "match source W/FPS" — see ExportSegmentGIF.
-            ok = ExportSegmentGIF(m_inputPath, seg, outPath, 0, 0.0);
+            ok = ExportSegmentGIF(m_inputPath, eff, outPath, 0, 0.0, gaps);
         } else if (seg.mode == ExportMode::SourceFormat) {
             outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, sourceFormatExt);
             LOG_INFO("Exporting segment %d/%d (stream copy) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
-            ok = ExportSegmentStreamCopy(m_inputPath, seg, outPath);
+            ok = ExportSegmentStreamCopy(m_inputPath, eff, outPath, copySpans);
             // Fallback: if MP4 mux failed (incompatible codec), retry with
             // original .mkv/.webm extension.
             if (!ok && !m_cancel && remuxToMp4) {
@@ -150,14 +208,14 @@ void Exporter::ExportThread() {
                 m_progress.currentItem = itemsDone + 1;
                 m_progress.running = true;
                 outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, srcExt);
-                ok = ExportSegmentStreamCopy(m_inputPath, seg, outPath);
+                ok = ExportSegmentStreamCopy(m_inputPath, eff, outPath, copySpans);
             }
         } else {
             outPath = BuildOutputPath(m_settings.outputPath, seg.name, i, ".gif");
             LOG_INFO("Exporting segment %d/%d (GIF) -> %s",
                      itemsDone + 1, totalItems, outPath.c_str());
-            ok = ExportSegmentGIF(m_inputPath, seg, outPath,
-                                  m_settings.gifWidth, m_settings.gifFps);
+            ok = ExportSegmentGIF(m_inputPath, eff, outPath,
+                                  m_settings.gifWidth, m_settings.gifFps, gaps);
         }
 
         if (!ok && !m_cancel) {
@@ -278,6 +336,126 @@ static bool FindFrameAtOrAfter(Demuxer& demuxer, double sec, int64_t targetPts,
     outDts = bestDts;
     outDur = bestDur;
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Exclusions: turning "segment minus excluded sections" into kept pieces
+// ---------------------------------------------------------------------------
+// Sorted, merged, non-empty exclusion spans.
+static std::vector<TimeSpan> NormalizeExclusions(const std::vector<ExclusionRange>& in) {
+    std::vector<TimeSpan> v;
+    for (const auto& x : in)
+        if (x.endSec > x.startSec) v.emplace_back(x.startSec, x.endSec);
+    std::sort(v.begin(), v.end());
+    std::vector<TimeSpan> merged;
+    for (const auto& s : v) {
+        if (!merged.empty() && s.first <= merged.back().second)
+            merged.back().second = std::max(merged.back().second, s.second);
+        else
+            merged.push_back(s);
+    }
+    return merged;
+}
+
+// The parts of [start, end] outside every (normalized) exclusion.
+static std::vector<TimeSpan> SubtractExclusions(double start, double end,
+                                                const std::vector<TimeSpan>& excl) {
+    std::vector<TimeSpan> out;
+    double cur = start;
+    for (const auto& x : excl) {
+        if (x.second <= cur) continue;
+        if (x.first >= end) break;
+        if (x.first > cur) out.emplace_back(cur, x.first);
+        cur = std::max(cur, x.second);
+        if (cur >= end) break;
+    }
+    if (cur < end) out.emplace_back(cur, end);
+    return out;
+}
+
+// Time of the first video keyframe whose pts is at or after `sec`. Stream
+// copy can only resume on a keyframe, so this is where a piece that follows an
+// excluded section begins. False if there is none (within a generous scan).
+static bool FindKeyframeAtOrAfter(Demuxer& demuxer, double sec, double& outSec) {
+    if (!demuxer.Seek(sec)) return false;
+    const int videoIdx = demuxer.GetVideoStreamIndex();
+    const AVRational tb = demuxer.GetVideoTimeBase();
+    const int64_t target = ff::SecondsToPts(sec, tb);
+    const int64_t scanLimit = ff::SecondsToPts(120.0, tb);
+    AVPacket* pkt = av_packet_alloc();
+    bool found = false;
+    while (demuxer.ReadPacket(pkt) >= 0) {
+        const bool hit = pkt->stream_index == videoIdx && (pkt->flags & AV_PKT_FLAG_KEY) &&
+                         pkt->pts != AV_NOPTS_VALUE && pkt->pts >= target;
+        const int64_t pts = pkt->pts;
+        const bool tooFar = pkt->stream_index == videoIdx && pts != AV_NOPTS_VALUE &&
+                            pts > target + scanLimit;
+        if (hit) {
+            // Nudge a quarter tick up so SecondsToPts (which truncates) lands
+            // back on this exact pts.
+            outSec = (static_cast<double>(pts) + 0.25) * av_q2d(tb);
+            found = true;
+        }
+        av_packet_unref(pkt);
+        if (hit || tooFar) break;
+    }
+    av_packet_free(&pkt);
+    return found;
+}
+
+// Where a piece that is followed by an excluded section can end so that what
+// is kept is self-contained. Packets arrive in decode order, and a reference
+// frame can be decoded before B-frames that display ahead of it. Cutting by
+// display time would keep those B-frames but drop their reference. So keep a
+// prefix of the decode order (counting only candidates at/after `startPts`)
+// whose display times all precede everything dropped, ending as close to
+// `limitPts` as possible without passing it. Returns false if no such prefix.
+struct CleanCut {
+    int keepCount = 0;        // candidate video packets kept, in decode order
+    int64_t lastPts = 0;      // display time of the last kept frame
+    int64_t endTs = 0;        // lastPts + its duration
+};
+static bool FindCleanCut(Demuxer& demuxer, double seekSec, int64_t startPts, int64_t limitPts,
+                         CleanCut& cut) {
+    if (!demuxer.Seek(seekSec)) return false;
+    const int videoIdx = demuxer.GetVideoStreamIndex();
+    const AVRational tb = demuxer.GetVideoTimeBase();
+    const int64_t marginTs = ff::SecondsToPts(1.0, tb);
+    const double fps = demuxer.GetVideoFrameRate();
+    const int64_t nominalDur = (fps > 0.0) ? ff::SecondsToPts(1.0 / fps, tb) : 0;
+
+    struct Cand { int64_t pts, dur; };
+    std::vector<Cand> cands;
+    AVPacket* pkt = av_packet_alloc();
+    while (demuxer.ReadPacket(pkt) >= 0) {
+        if (pkt->stream_index == videoIdx && pkt->pts != AV_NOPTS_VALUE && pkt->pts >= startPts) {
+            cands.push_back({pkt->pts, pkt->duration > 0 ? pkt->duration : nominalDur});
+            if (pkt->dts != AV_NOPTS_VALUE && pkt->dts > limitPts + marginTs) {
+                av_packet_unref(pkt);
+                break;
+            }
+        }
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+
+    const int n = static_cast<int>(cands.size());
+    std::vector<int64_t> sufMin(n + 1, INT64_MAX), preMax(n, INT64_MIN);
+    for (int i = n - 1; i >= 0; --i) sufMin[i] = std::min(sufMin[i + 1], cands[i].pts);
+    for (int i = 0; i < n; ++i)
+        preMax[i] = std::max(i ? preMax[i - 1] : INT64_MIN, cands[i].pts);
+    for (int m = n; m >= 1; --m) {
+        if (preMax[m - 1] > limitPts) continue;
+        if (sufMin[m] <= preMax[m - 1]) continue;  // a dropped frame displays before a kept one
+        int64_t dur = nominalDur;
+        for (int i = 0; i < m; ++i)
+            if (cands[i].pts == preMax[m - 1]) { dur = cands[i].dur; break; }
+        cut.keepCount = m;
+        cut.lastPts = preMax[m - 1];
+        cut.endTs = preMax[m - 1] + dur;
+        return true;
+    }
+    return false;
 }
 
 // Resolve both ends of `range` to frames. Leaves the demuxer positioned
@@ -658,7 +836,8 @@ static std::deque<PacketPtr> CollectSubtitleLeadIns(const std::string& path, dou
 // ---------------------------------------------------------------------------
 bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
                                         const TimeRange& range,
-                                        const std::string& outputPath) {
+                                        const std::string& outputPath,
+                                        const std::vector<TimeSpan>& spansIn) {
     PROFILE_SCOPE();
     Demuxer demuxer;
     if (!demuxer.Open(inputPath, "export")) {
@@ -783,18 +962,44 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         return false;
     }
 
+    // Pieces to join. One piece (the default) is the plain single-range copy.
+    const std::vector<TimeSpan> spans =
+        spansIn.empty() ? std::vector<TimeSpan>{{range.startSec, range.endSec}} : spansIn;
+    auto isSubStream = [&](int idx) {
+        return inFmt->streams[idx]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    };
+    double estTotalDuration = 0.0;  // post-speed; for the progress bar only
+    for (const auto& sp : spans) estTotalDuration += sp.second - sp.first;
+    if (speedScaled) estTotalDuration /= range.speed;
+
+    // Output position (video time base, pre-speed) where the next piece starts.
+    int64_t outCursor = 0;
+    std::vector<int64_t> lastOutDts(outFmt->nb_streams, AV_NOPTS_VALUE);
+    bool allSnapped = true;
+    double effSegDuration = 0.0;
+    const AVRational outVtb = (videoInIdx >= 0) ? inFmt->streams[videoInIdx]->time_base
+                                                : AVRational{1, AV_TIME_BASE};
+    AVPacket* pkt = av_packet_alloc();
+
+    for (size_t pieceIdx = 0; pieceIdx < spans.size() && !m_cancel; ++pieceIdx) {
+        const bool firstPiece = (pieceIdx == 0);
+        const bool lastPiece = (pieceIdx + 1 == spans.size());
+        TimeRange pr = range;
+        pr.startSec = spans[pieceIdx].first;
+        pr.endSec = spans[pieceIdx].second;
+
     // Snap the range to the frames shown at the marks (see SegmentFrames):
     // the edit list then starts on a frame boundary and the out frame is
     // included.
     SegmentFrames sf;
-    bool snapped = (videoInIdx >= 0) && ResolveSegmentFrames(demuxer, range, sf);
+    bool snapped = (videoInIdx >= 0) && ResolveSegmentFrames(demuxer, pr, sf);
     if (!snapped)
         LOG_WARN("Segment export: no video timestamps to snap to; cutting at raw mark times");
 
     // Seek to start of range. av_seek_frame with BACKWARD lands on the
-    // keyframe at or before range.startSec — stream copy can only start at a
+    // keyframe at or before pr.startSec — stream copy can only start at a
     // keyframe.
-    demuxer.Seek(range.startSec);
+    demuxer.Seek(pr.startSec);
 
     // Start/end PTS per stream come from the in/out frames, not the first
     // keyframe read. Packets between the pre-roll keyframe and the in frame
@@ -808,8 +1013,8 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
     // subtitles cut.
     AVRational vtb = (videoInIdx >= 0) ? inFmt->streams[videoInIdx]->time_base
                                        : AVRational{1, AV_TIME_BASE};
-    int64_t videoStartPts = snapped ? sf.inPts  : ff::SecondsToPts(range.startSec, vtb);
-    int64_t videoEndPts   = snapped ? sf.outPts : ff::SecondsToPts(range.endSec, vtb);
+    int64_t videoStartPts = snapped ? sf.inPts  : ff::SecondsToPts(pr.startSec, vtb);
+    int64_t videoEndPts   = snapped ? sf.outPts : ff::SecondsToPts(pr.endSec, vtb);
     int64_t videoEndTs    = snapped ? sf.outPts + sf.outDur : videoEndPts;
 
     // Per-stream segment bounds in each stream's own time base. Video's end
@@ -825,13 +1030,35 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         }
         AVRational tb = inFmt->streams[i]->time_base;
         segStart[i] = (videoInIdx >= 0) ? av_rescale_q(videoStartPts, vtb, tb)
-                                        : ff::SecondsToPts(range.startSec, tb);
+                                        : ff::SecondsToPts(pr.startSec, tb);
         segEnd[i]   = (videoInIdx >= 0) ? av_rescale_q(videoEndTs, vtb, tb)
-                                        : ff::SecondsToPts(range.endSec, tb);
+                                        : ff::SecondsToPts(pr.endSec, tb);
     }
 
-    double segDuration = static_cast<double>(videoEndTs - videoStartPts) * av_q2d(vtb);
-    double effSegDuration = speedScaled ? segDuration / range.speed : segDuration;
+
+    allSnapped = allSnapped && snapped;
+
+    // Non-final pieces end on a self-contained cut (see FindCleanCut): the
+    // MP4 edit list that normally hides trailing reference frames can't do
+    // that mid-file. videoEndPts is the first frame at/after the exclusion's
+    // start, which belongs to the exclusion, so the cut stays strictly before it.
+    CleanCut cut;
+    if (!lastPiece) {
+        if (!snapped ||
+            !FindCleanCut(demuxer, pr.startSec, videoStartPts, videoEndPts - 1, cut)) {
+            LOG_WARN("Segment export: piece %zu has no self-contained cut before the excluded section; dropping it",
+                     pieceIdx + 1);
+            continue;
+        }
+        videoEndPts = cut.lastPts;
+        videoEndTs = cut.endTs;
+        for (int i = 0; i < static_cast<int>(inFmt->nb_streams); i++) {
+            if (streams[i].outIdx < 0) continue;
+            if (i == videoInIdx) { segEnd[i] = videoEndPts; continue; }
+            segEnd[i] = av_rescale_q(videoEndTs, vtb, inFmt->streams[i]->time_base);
+        }
+        demuxer.Seek(pr.startSec);
+    }
 
     // Cues already showing at the in frame go first; the copy loop then
     // skips every cue starting before it, so none is written twice.
@@ -842,14 +1069,14 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
             if (streams[i].outIdx >= 0 && inFmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
                 subStreams.push_back(i);
         if (!subStreams.empty() && videoInIdx >= 0)
-            subLeadIns = CollectSubtitleLeadIns(inputPath, range.startSec, videoStartPts,
+            subLeadIns = CollectSubtitleLeadIns(inputPath, pr.startSec, videoStartPts,
                                                 subStreams, segStart, m_cancel);
     }
 
     // Read and write packets
-    AVPacket* pkt = av_packet_alloc();
     std::vector<int64_t> lastDts(inFmt->nb_streams, AV_NOPTS_VALUE);
     bool done = false;
+    int candIdx = 0;  // video packets at/after the piece start seen so far (decode order)
     while (!done && !m_cancel) {
         const bool leadIn = !subLeadIns.empty();
         if (leadIn) {
@@ -874,6 +1101,13 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
             continue;
         }
         const int64_t endPts = segEnd[inIdx];
+        // Pieces after the first: nothing before the piece's keyframe belongs
+        // to it (earlier GOP, and leading pictures that reference it).
+        if (!firstPiece && !isSubStream(inIdx) && pkt->pts != AV_NOPTS_VALUE &&
+            pkt->pts < segStart[inIdx]) {
+            av_packet_unref(pkt);
+            continue;
+        }
         const bool isSub = inFmt->streams[inIdx]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
 
         // Speed-changed copies: rewrite in-band parameter sets (see
@@ -928,7 +1162,15 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         // to the out frame plus the frames decoded before it (references its
         // trailing B-frames may need); the MP4 edit list hides those, other
         // containers would show them. Audio ends at the segment's end.
-        if (pkt->pts != AV_NOPTS_VALUE) {
+        if (!lastPiece && inIdx == videoInIdx && pkt->pts != AV_NOPTS_VALUE &&
+            pkt->pts >= segStart[inIdx]) {
+            // Self-contained end (see FindCleanCut): keep exactly the first
+            // keepCount candidates in decode order.
+            if (++candIdx > cut.keepCount) {
+                av_packet_unref(pkt);
+                continue;
+            }
+        } else if (pkt->pts != AV_NOPTS_VALUE) {
             bool past;
             if (inIdx == videoInIdx) {
                 bool decodedBeforeOut = snapped && isMp4 && pkt->dts != AV_NOPTS_VALUE &&
@@ -973,11 +1215,13 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         AVStream* outStream = outFmt->streams[outIdx];
 
         pkt->stream_index = outIdx;
+        // Where this piece starts in the joined output (0 for the first).
+        const int64_t outBase = av_rescale_q(outCursor, vtb, outStream->time_base);
         if (pkt->pts != AV_NOPTS_VALUE) {
-            pkt->pts = av_rescale_q(pkt->pts - startPts, inStream->time_base, outStream->time_base);
+            pkt->pts = av_rescale_q(pkt->pts - startPts, inStream->time_base, outStream->time_base) + outBase;
         }
         if (pkt->dts != AV_NOPTS_VALUE) {
-            pkt->dts = av_rescale_q(pkt->dts - startPts, inStream->time_base, outStream->time_base);
+            pkt->dts = av_rescale_q(pkt->dts - startPts, inStream->time_base, outStream->time_base) + outBase;
         }
         pkt->duration = av_rescale_q(pkt->duration, inStream->time_base, outStream->time_base);
         pkt->pos = -1;
@@ -996,15 +1240,25 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         // Update progress within segment. Output timestamps are post-speed
         // scaled; compare to the effective (post-speed) duration so progress
         // tops out at 1.0 regardless of speed.
-        if (effSegDuration > 0.0 && pkt->pts != AV_NOPTS_VALUE) {
+        if (estTotalDuration > 0.0 && pkt->pts != AV_NOPTS_VALUE) {
             double pktTime = static_cast<double>(pkt->pts) * av_q2d(outStream->time_base);
-            float segProgress = static_cast<float>(pktTime / effSegDuration);
+            float segProgress = static_cast<float>(pktTime / estTotalDuration);
             segProgress = std::max(0.0f, std::min(segProgress, 1.0f));
 
             int totalItems = std::max(1, m_progress.totalItems.load());
             float base = static_cast<float>(m_progress.currentItem - 1) / totalItems;
             m_progress.fraction = base + segProgress / totalItems;
         }
+
+        // Joined pieces: the next piece's first dts can land at or before the
+        // previous piece's last (reorder delay); the muxer needs strictly
+        // increasing dts, so nudge it forward.
+        if (!firstPiece && pkt->dts != AV_NOPTS_VALUE && lastOutDts[outIdx] != AV_NOPTS_VALUE &&
+            pkt->dts <= lastOutDts[outIdx]) {
+            pkt->dts = lastOutDts[outIdx] + 1;
+            if (pkt->pts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+        }
+        if (pkt->dts != AV_NOPTS_VALUE) lastOutDts[outIdx] = pkt->dts;
 
         ret = av_interleaved_write_frame(outFmt, pkt);
         if (ret < 0) {
@@ -1016,6 +1270,24 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
         av_packet_unref(pkt);
     }
 
+
+    // The next piece starts where this one's display ends.
+    outCursor += videoEndTs - videoStartPts;
+    }  // pieces
+
+    if (spans.size() > 1 && !allSnapped) {
+        m_progress.SetError("Cutting excluded sections needs video timestamps, which this file lacks");
+        av_packet_free(&pkt);
+        av_bsf_free(&videoBsf);
+        av_write_trailer(outFmt);
+        if (!(outFmt->oformat->flags & AVFMT_NOFILE))
+            avio_closep(&outFmt->pb);
+        avformat_free_context(outFmt);
+        return false;
+    }
+    effSegDuration =
+        static_cast<double>(outCursor) * av_q2d(outVtb) / (speedScaled ? range.speed : 1.0);
+
     av_packet_free(&pkt);
     av_bsf_free(&videoBsf);
     av_write_trailer(outFmt);
@@ -1026,7 +1298,7 @@ bool Exporter::ExportSegmentStreamCopy(const std::string& inputPath,
 
     // The trailing reference frames extended the muxer's edit list; pull it
     // back to the segment (post-speed duration).
-    if (snapped && isMp4 && !TrimMp4Presentation(outputPath, effSegDuration))
+    if (allSnapped && isMp4 && !TrimMp4Presentation(outputPath, effSegDuration))
         LOG_WARN("Segment export: could not trim the MP4 edit list; trailing reference frames may show");
     return true;
 
@@ -1045,7 +1317,8 @@ cleanup:
 bool Exporter::ExportSegmentGIF(const std::string& inputPath,
                                  const TimeRange& range,
                                  const std::string& outputPath,
-                                 int gifWidth, double gifFps) {
+                                 int gifWidth, double gifFps,
+                                 const std::vector<TimeSpan>& gaps) {
     PROFILE_SCOPE();
     // Open input
     Demuxer demuxer;
@@ -1293,6 +1566,11 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
     // One output interval of the fps resampler, in source ticks.
     const int64_t outIntervalTs = ff::SecondsToPts(1.0 / srcSampleFps, srcTimeBase) + 1;
     int64_t frameCount = 0;
+    // Excluded spans in source ticks. Frames inside one are dropped; later
+    // frames shift back by everything removed before them.
+    std::vector<std::pair<int64_t, int64_t>> gapTicks;
+    for (const auto& g : gaps)
+        gapTicks.emplace_back(ff::SecondsToPts(g.first, srcTimeBase), ff::SecondsToPts(g.second, srcTimeBase));
 
     auto encodeFilteredFrames = [&]() -> bool {
         PROFILE_SCOPE_N("GIF::EncodeFilteredFrames");
@@ -1341,6 +1619,12 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
         if (pts == AV_NOPTS_VALUE) pts = frame->pts;
         if (pts < sf.inPts) return 1;  // keyframe pre-roll before the in frame
 
+        int64_t removed = 0;
+        for (const auto& g : gapTicks) {
+            if (pts >= g.first && pts < g.second) return 1;  // inside an excluded section
+            if (pts >= g.second) removed += g.second - g.first;
+        }
+
         // Stretch the out frame to a full output interval so the end of
         // stream lands in the next slot and the resampler emits it.
         if (pts >= sf.outPts)
@@ -1357,7 +1641,7 @@ bool Exporter::ExportSegmentGIF(const std::string& inputPath,
 
         // In frame at t=0 so it owns the resampler's first slot; output
         // timestamps are regenerated anyway.
-        frame->pts = pts - sf.inPts;
+        frame->pts = pts - sf.inPts - removed;
 
         if (hdr) {
             // Tone-map the HDR frame to SDR RGBA8, wrap it in an rgba AVFrame

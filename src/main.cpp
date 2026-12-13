@@ -16,7 +16,7 @@
 #endif
 
 // Headless single-segment export:
-//   ScrubCut -export-segment <startSec> <endSec> <inputPath> [outputBasePath] [-gif] [-speed <x>]
+//   ScrubCut -export-segment <startSec> <endSec> <inputPath> [outputBasePath] [-gif] [-speed <x>] [-exclude <s> <e>]...
 // outputBasePath works the same as the UI's "output directory + base name":
 // the exporter appends the mark name and source extension. If omitted, the
 // default is the input file's directory + stem, matching the UI default.
@@ -45,12 +45,25 @@ static int RunExportSegment(int argc, char* argv[]) {
     r.mode = CommandLine::Get().HasFlag("-gif") ? ExportMode::GIF : ExportMode::SourceFormat;
     r.speed = std::stod(CommandLine::Get().GetValue("-speed", "1"));
     s.segments.push_back(r);
+    // -exclude <startSec> <endSec> (repeatable): cut that span out of the segment.
+    for (int i = 1; i + 2 < argc; ++i) {
+        if (std::strcmp(argv[i], "-exclude") == 0) {
+            ExclusionRange x;
+            x.startSec = std::stod(argv[i + 1]);
+            x.endSec   = std::stod(argv[i + 2]);
+            s.exclusions.push_back(x);
+        }
+    }
 
     Exporter exp;
     exp.Start(input, s);
     while (exp.IsRunning())
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    return exp.GetProgress().error ? 1 : 0;
+    if (exp.GetProgress().error) {
+        fprintf(stderr, "export failed: %s\n", exp.GetProgress().GetError().c_str());
+        return 1;
+    }
+    return 0;
 }
 
 // Headless single-frame PNG export:

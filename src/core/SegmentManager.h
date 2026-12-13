@@ -42,6 +42,31 @@ public:
         }
     }
 
+    int AddExclusion(double startSec, double endSec) {
+        if (startSec > endSec) std::swap(startSec, endSec);
+        m_exclusions.push_back({startSec, endSec, m_nextAddSeq++});
+        ++m_revision;
+        int idx = static_cast<int>(m_exclusions.size()) - 1;
+        LOG_INFO("AddExclusion idx=%d t=%.3f-%.3fs", idx, startSec, endSec);
+        return idx;
+    }
+
+    void RemoveExclusion(int index) {
+        if (index >= 0 && index < static_cast<int>(m_exclusions.size())) {
+            m_exclusions.erase(m_exclusions.begin() + index);
+            ++m_revision;
+        }
+    }
+
+    void UpdateExclusion(int index, double startSec, double endSec) {
+        if (index >= 0 && index < static_cast<int>(m_exclusions.size())) {
+            if (startSec > endSec) std::swap(startSec, endSec);
+            m_exclusions[index].startSec = startSec;
+            m_exclusions[index].endSec = endSec;
+            ++m_revision;
+        }
+    }
+
     void RemoveFrame(int index) {
         if (index >= 0 && index < static_cast<int>(m_frames.size())) {
             m_frames.erase(m_frames.begin() + index);
@@ -49,31 +74,33 @@ public:
         }
     }
 
-    // Removes the most-recently-added mark of either type. No-op if empty.
+    // Removes the most-recently-added mark of any type. No-op if empty.
     void RemoveLastMark() {
-        int lastSegIdx = -1;
-        int lastFrameIdx = -1;
-        uint64_t segSeq = 0, frameSeq = 0;
-        for (int i = 0; i < static_cast<int>(m_segments.size()); ++i) {
-            if (lastSegIdx < 0 || m_segments[i].addSeq > segSeq) {
-                segSeq = m_segments[i].addSeq;
-                lastSegIdx = i;
-            }
-        }
-        for (int i = 0; i < static_cast<int>(m_frames.size()); ++i) {
-            if (lastFrameIdx < 0 || m_frames[i].addSeq > frameSeq) {
-                frameSeq = m_frames[i].addSeq;
-                lastFrameIdx = i;
-            }
-        }
-        if (lastSegIdx < 0 && lastFrameIdx < 0) return;
+        enum Kind { None, Segment, Frame, Exclusion } kind = None;
+        int idx = -1;
+        uint64_t best = 0;
+        auto consider = [&](Kind k, int i, uint64_t seq) {
+            if (kind == None || seq > best) { kind = k; idx = i; best = seq; }
+        };
+        for (int i = 0; i < static_cast<int>(m_segments.size()); ++i) consider(Segment, i, m_segments[i].addSeq);
+        for (int i = 0; i < static_cast<int>(m_frames.size()); ++i) consider(Frame, i, m_frames[i].addSeq);
+        for (int i = 0; i < static_cast<int>(m_exclusions.size()); ++i) consider(Exclusion, i, m_exclusions[i].addSeq);
+        if (kind == None) return;
         ++m_revision;
-        if (lastFrameIdx < 0 || (lastSegIdx >= 0 && segSeq > frameSeq)) {
-            LOG_INFO("RemoveLastMark kind=Segment idx=%d", lastSegIdx);
-            m_segments.erase(m_segments.begin() + lastSegIdx);
-        } else {
-            LOG_INFO("RemoveLastMark kind=Frame idx=%d", lastFrameIdx);
-            m_frames.erase(m_frames.begin() + lastFrameIdx);
+        switch (kind) {
+            case Segment:
+                LOG_INFO("RemoveLastMark kind=Segment idx=%d", idx);
+                m_segments.erase(m_segments.begin() + idx);
+                break;
+            case Frame:
+                LOG_INFO("RemoveLastMark kind=Frame idx=%d", idx);
+                m_frames.erase(m_frames.begin() + idx);
+                break;
+            case Exclusion:
+                LOG_INFO("RemoveLastMark kind=Exclusion idx=%d", idx);
+                m_exclusions.erase(m_exclusions.begin() + idx);
+                break;
+            case None: break;
         }
     }
 
@@ -131,7 +158,9 @@ public:
     void Clear() {
         m_segments.clear();
         m_frames.clear();
+        m_exclusions.clear();
         m_pendingMarkIn.reset();
+        m_pendingExcludeIn.reset();
         m_nextNameIndex = 0;
         m_nextAddSeq = 0;
         ++m_revision;
@@ -140,10 +169,14 @@ public:
     // Replace all marks with a saved set (see RecentFiles). Name/color and
     // add-order counters continue past the restored marks so new marks get
     // fresh numbers and RemoveLastMark keeps working.
-    void Restore(std::vector<TimeRange> segments, std::vector<FrameMark> frames) {
+    void Restore(std::vector<TimeRange> segments, std::vector<FrameMark> frames,
+                 std::vector<ExclusionRange> exclusions = {}) {
         Clear();
         m_segments = std::move(segments);
         m_frames = std::move(frames);
+        m_exclusions = std::move(exclusions);
+        for (const auto& e : m_exclusions)
+            m_nextAddSeq = std::max(m_nextAddSeq, e.addSeq + 1);
         for (const auto& s : m_segments) {
             m_nextNameIndex = std::max(m_nextNameIndex, s.colorIndex + 1);
             m_nextAddSeq = std::max(m_nextAddSeq, s.addSeq + 1);
@@ -167,6 +200,18 @@ public:
         }
     }
 
+    // Exclude-start / exclude-end workflow, same shape as mark in/out.
+    void SetExcludeIn(double sec) { m_pendingExcludeIn = sec; }
+    // Returns true if an exclusion was added (a start was pending).
+    bool SetExcludeOut(double sec) {
+        if (!m_pendingExcludeIn.has_value()) return false;
+        AddExclusion(m_pendingExcludeIn.value(), sec);
+        m_pendingExcludeIn.reset();
+        return true;
+    }
+    bool HasPendingExcludeIn() const { return m_pendingExcludeIn.has_value(); }
+    double GetPendingExcludeIn() const { return m_pendingExcludeIn.value_or(0.0); }
+
     void ClearPendingMark() { m_pendingMarkIn.reset(); }
     bool HasPendingMarkIn() const { return m_pendingMarkIn.has_value(); }
     double GetPendingMarkIn() const { return m_pendingMarkIn.value_or(0.0); }
@@ -175,7 +220,9 @@ public:
     const std::vector<FrameMark>& GetFrames() const { return m_frames; }
     int GetCount() const { return static_cast<int>(m_segments.size()); }
     int GetFrameCount() const { return static_cast<int>(m_frames.size()); }
-    int GetTotalCount() const { return GetCount() + GetFrameCount(); }
+    const std::vector<ExclusionRange>& GetExclusions() const { return m_exclusions; }
+    int GetExclusionCount() const { return static_cast<int>(m_exclusions.size()); }
+    int GetTotalCount() const { return GetCount() + GetFrameCount() + GetExclusionCount(); }
 
     // Bumped on every change to the persisted marks (not the pending mark-in),
     // so callers can cheaply detect edits that need saving.
@@ -184,7 +231,9 @@ public:
 private:
     std::vector<TimeRange> m_segments;
     std::vector<FrameMark> m_frames;
+    std::vector<ExclusionRange> m_exclusions;
     std::optional<double> m_pendingMarkIn;
+    std::optional<double> m_pendingExcludeIn;
     int m_nextNameIndex = 0;
     uint64_t m_nextAddSeq = 0;
     uint64_t m_revision = 0;

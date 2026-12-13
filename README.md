@@ -18,6 +18,7 @@ Prebuilt Windows and macOS installers are available on the [Releases page](https
 ### Cut
 
 - **Trimming** -- mark multiple in/out segments, export them as separate files
+- **Excluded sections** -- mark sections to cut out (drawn crimson on the timeline). Every exported segment has them removed and the remaining pieces joined into one file; with no segments marked, the whole video is exported minus the exclusions. Playback skips an excluded section when it runs into one, but plays through if you start or seek inside it. Stream-copy exports resume after a cut at the next keyframe, so a little footage after each cut (up to one GOP) may be dropped, and the piece before a cut may end a few frames early; GIF exports cut frame-exactly.
 - **Frame grabbing** -- mark individual frames, export them as PNG stills
 - **Export formats**
   - Segments: original format (stream copy, no re-encoding) or GIF. MKV/WebM sources are remuxed into MP4 so the cuts are frame-accurate at both ends — the bitstream is bit-identical, just a different container. GIF sources only support GIF exports.
@@ -132,6 +133,7 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | Mark In                     | I  or  [                             | I  or  [                                    |
 | Mark Out                    | O  or  ]                             | O  or  ]                                    |
 | Mark Frame                  | P                                    | P                                           |
+| Exclude start / end         | X  /  C                              | X  /  C                                     |
 | Remove last mark            | Delete  or  Backspace                | Delete  or  Backspace                       |
 | Add mark on timeline        | Ctrl + click (frame) / drag (segment) | Ctrl + click (frame) / drag (segment)      |
 | Export                      | Ctrl + E                             | Cmd + E                                     |
@@ -155,7 +157,7 @@ Shortcuts are grouped the same way as the in-app help panel (press **?**).
 | `-profile-wait`  | Like `-profile`, but block at launch until a Tracy viewer connects so the startup flow is fully captured. |
 | `-log`           | Allocate a console for stdout/stderr (Windows only)             |
 | `-resetlayout`   | Reset the docked panel layout to defaults                       |
-| `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>]` | Headless export of a single segment; no UI. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |
+| `-export-segment <startSec> <endSec> <input> [outputBase] [-gif] [-speed <x>] [-exclude <startSec> <endSec>]...` | Headless export of a single segment; no UI. `-exclude` (repeatable) cuts a span out of it. Defaults `outputBase` to the input's directory and stem. Output is `<outputBase>_001.<input_ext>` (or `.gif`). |
 | `-export-frame <timeSec> <input> [outputBase]` | Headless PNG export of the frame shown at `timeSec`; no UI. Defaults `outputBase` like `-export-segment`. Output is `<outputBase>_001.png`. |
 
 ## Tech stack

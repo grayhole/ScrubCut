@@ -42,6 +42,7 @@ private:
     // proportional window repositioning for the duration of the drag.
     void RenderFrame(bool duringLiveResize = false);
     void Render();
+    void SkipExcludedSections();
     static bool SDLCALL ResizeEventWatch(void* userdata, SDL_Event* event);
 
     // --- Media: audio / subtitle track selection ---
@@ -105,6 +106,7 @@ private:
     void AutoSaveMarks();
     bool m_recentsRememberMarks = true;
     bool m_recentsRememberPlayhead = false;
+    double m_exclPrevPlayTime = -1.0;     // previous playback time while playing; -1 = none
     uint64_t m_marksSavedRevision = 0;   // SegmentManager revision last saved
     uint64_t m_marksLastSeenRevision = 0;
     uint64_t m_marksChangedNS = 0;       // when the revision last changed

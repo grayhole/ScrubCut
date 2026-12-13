@@ -72,6 +72,16 @@ inline bool EffectiveKeepAudio(const TimeRange& range) {
     return range.keepAudio && !AudioForciblyDropped(range);
 }
 
+// A section of the video to cut out on export (marked with the exclude
+// start/end shortcuts, drawn crimson on the timeline). Applies to every
+// exported segment; with no segments marked, the whole video is exported with
+// these removed.
+struct ExclusionRange {
+    double startSec = 0.0;
+    double endSec = 0.0;
+    uint64_t addSeq = 0;  // monotonic add order, shared counter with TimeRange/FrameMark
+};
+
 struct FrameMark {
     double timeSec = 0.0;
     std::string name;
@@ -140,6 +150,12 @@ struct ExportSettings {
     bool useBaseName = true;     // false: files are named by mark name alone
     std::vector<TimeRange> segments;
     std::vector<FrameMark> frames;
+    // Sections cut out of every exported segment. Unsorted/overlapping is fine;
+    // the exporter normalizes them.
+    std::vector<ExclusionRange> exclusions;
+    // Whole-video duration, used for the implicit "whole video" export when
+    // exclusions are set but no segments are marked.
+    double wholeVideoDurationSec = 0.0;
     int gifWidth = 480;
     double gifFps = 15.0;
     // HDR->SDR operator used when re-encoding HDR sources (GIF/PNG). Mirrors the

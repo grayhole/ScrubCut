@@ -941,6 +941,7 @@ void App::OpenFile(const std::string& rawPath) {
         const double dur = m_player.GetDuration();
         std::vector<TimeRange> segs;
         std::vector<FrameMark> frames;
+        std::vector<ExclusionRange> exclusions;
         for (TimeRange r : saved->segments) {
             if (dur > 0.0) {
                 if (r.startSec >= dur) continue;
@@ -950,8 +951,16 @@ void App::OpenFile(const std::string& rawPath) {
         }
         for (const FrameMark& f : saved->frames)
             if (dur <= 0.0 || f.timeSec <= dur) frames.push_back(f);
-        const int dropped = saved->MarkCount() - static_cast<int>(segs.size() + frames.size());
-        m_segments.Restore(std::move(segs), std::move(frames));
+        for (ExclusionRange x : saved->exclusions) {
+            if (dur > 0.0) {
+                if (x.startSec >= dur) continue;
+                x.endSec = std::min(x.endSec, dur);
+            }
+            exclusions.push_back(x);
+        }
+        const int dropped = saved->MarkCount() -
+                            static_cast<int>(segs.size() + frames.size() + exclusions.size());
+        m_segments.Restore(std::move(segs), std::move(frames), std::move(exclusions));
         const int restored = m_segments.GetTotalCount();
         LOG_INFO("Restored %d saved mark(s), dropped %d past end", restored, dropped);
         if (restored > 0) {
@@ -1555,7 +1564,8 @@ void App::SaveCurrentFileToRecents() {
     PROFILE_SCOPE();
     if (m_currentFilePath.empty()) return;
     if (m_recentsRememberMarks) {
-        m_recents.SetMarks(m_currentFilePath, m_segments.GetSegments(), m_segments.GetFrames());
+        m_recents.SetMarks(m_currentFilePath, m_segments.GetSegments(), m_segments.GetFrames(),
+                           m_segments.GetExclusions());
         m_marksSavedRevision = m_marksLastSeenRevision = m_segments.GetRevision();
     }
     if (m_recentsRememberPlayhead && m_player.HasMedia())
@@ -1834,6 +1844,24 @@ void App::ProcessEvents() {
                     BumpUIActivity();
                 }
                 break;
+            case SDLK_X:
+                if (!noMod) break;
+                if (m_player.HasMedia()) {
+                    m_segments.SetExcludeIn(m_seekTarget);
+                    FlashLabeledTime("Exclude Start", m_seekTarget);
+                    BumpUIActivity();
+                }
+                break;
+            case SDLK_C:
+                if (!noMod) break;
+                if (m_player.HasMedia() && m_segments.HasPendingExcludeIn()) {
+                    m_segments.SetExcludeOut(m_seekTarget);
+                    if (!m_showSegments && !m_segmentsClosedManually)
+                        m_showSegments = true;
+                    FlashLabeledTime("Exclude End", m_seekTarget);
+                    BumpUIActivity();
+                }
+                break;
             case SDLK_E:
                 // Defer: ImGui's IsPopupOpen needs a current window context
                 // (set up during BeginFrame), but this handler runs before
@@ -1936,6 +1964,42 @@ void App::ProcessEvents() {
     }
 }
 
+// Playback skips an excluded section when it runs *into* one. Starting
+// playback (or seeking) inside one plays through it: the previous-time
+// tracker only exists while playing, and every seek/pause clears it, so the
+// first playing frame after a seek can never register as a crossing.
+void App::SkipExcludedSections() {
+    if (!m_player.HasMedia() || !m_player.IsPlaying() || m_player.IsSeekBusy()) {
+        m_exclPrevPlayTime = -1.0;
+        return;
+    }
+    const double cur = m_player.GetPlaybackTime();
+    const double prev = m_exclPrevPlayTime;
+    m_exclPrevPlayTime = cur;
+    if (prev < 0.0 || m_segments.GetExclusionCount() == 0) return;
+
+    const auto& excls = m_segments.GetExclusions();
+    for (const ExclusionRange& x : excls) {
+        if (!(prev < x.startSec && cur >= x.startSec && cur < x.endSec)) continue;
+        // Land past the whole run of touching/overlapping exclusions, since
+        // the post-seek resume would otherwise start inside the next one.
+        double target = x.endSec;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const ExclusionRange& y : excls) {
+                if (y.startSec <= target && y.endSec > target) {
+                    target = y.endSec;
+                    grew = true;
+                }
+            }
+        }
+        LOG_INFO("Skipping excluded section at %.3fs -> %.3fs", cur, target);
+        m_player.SeekTo(target, /*resumeAfter=*/true);
+        m_exclPrevPlayTime = -1.0;
+        return;
+    }
+}
+
 void App::Render() {
     PROFILE_SCOPE();
     g_tooltipsEnabled = m_showTooltips;
@@ -1948,6 +2012,8 @@ void App::Render() {
     if (!m_isTimelineSeeking && m_player.HasMedia()) {
         m_seekTarget = m_player.GetSeekTargetTime();
     }
+
+    SkipExcludedSections();
 
     m_ui.BeginFrame();
 
@@ -2170,7 +2236,8 @@ void App::Render() {
                     const bool isOpen = e.path == m_currentFilePath;
                     const auto& segs = isOpen ? m_segments.GetSegments() : e.segments;
                     const auto& frames = isOpen ? m_segments.GetFrames() : e.frames;
-                    const int markCount = static_cast<int>(segs.size() + frames.size());
+                    const auto& excls = isOpen ? m_segments.GetExclusions() : e.exclusions;
+                    const int markCount = static_cast<int>(segs.size() + frames.size() + excls.size());
                     std::string label = std::filesystem::path(e.path).filename().string();
                     // Grayed "(this video)" suffix: MenuItem can't color part of
                     // its label, so pad it with spaces and draw over them.
@@ -2247,7 +2314,8 @@ void App::Render() {
                 if (!toReopen.empty()) RequestOpenFile(toReopen);
             }
             if (ImGui::MenuItem("Export Segments...", (std::string(kKeys.cmdName) + "+E").c_str(),
-                                false, m_segments.GetCount() > 0 && !m_exporter.IsRunning())) {
+                                false, (m_segments.GetCount() > 0 || m_segments.GetExclusionCount() > 0) &&
+                                           !m_exporter.IsRunning())) {
                 m_showExportDialog = true;
                 // Pre-fill defaults
                 auto stem = std::filesystem::path(m_currentFilePath).stem().string();
@@ -3174,6 +3242,28 @@ void App::Render() {
             }
         }
 
+        // Excluded sections (cut out on export): crimson fill, border, and a
+        // permanent diagonal hatch so they read as "removed", not as a segment.
+        if (duration > 0.0) {
+            const auto& excls = m_segments.GetExclusions();
+            for (int i = 0; i < static_cast<int>(excls.size()); i++) {
+                float x0 = barPos.x + static_cast<float>(excls[i].startSec / duration) * barWidth;
+                float x1 = barPos.x + static_cast<float>(excls[i].endSec / duration) * barWidth;
+                drawList->AddRectFilled(ImVec2(x0, barPos.y), ImVec2(x1, barPos.y + barHeight),
+                                        fadeCol(220, 20, 60, 130));
+                drawList->PushClipRect(ImVec2(x0, barPos.y), ImVec2(x1, barPos.y + barHeight), true);
+                float spacing = 8.0f * uiScale;
+                for (float offset = -barHeight; offset < (x1 - x0) + barHeight; offset += spacing) {
+                    drawList->AddLine(ImVec2(x0 + offset, barPos.y + barHeight),
+                                      ImVec2(x0 + offset + barHeight, barPos.y),
+                                      fadeCol(220, 20, 60, 200), 1.5f * uiScale);
+                }
+                drawList->PopClipRect();
+                drawList->AddRect(ImVec2(x0, barPos.y), ImVec2(x1, barPos.y + barHeight),
+                                  fadeCol(220, 20, 60, 255), 0.0f, 0, 2.0f * uiScale);
+            }
+        }
+
         // Frame marks — vertical line + triangle caps at top and bottom of the
         // bar (pointing inward). Draw the two caps as stacked integer-height
         // rectangles (a discrete pixel pyramid) instead of AA triangles — this
@@ -3234,6 +3324,16 @@ void App::Render() {
                 if (yEnd > barPos.y + barHeight) yEnd = barPos.y + barHeight;
                 drawList->AddLine(ImVec2(mx, y), ImVec2(mx, yEnd),
                                   fadeCol(255, 200, 50, 180), 2.0f * uiScale);
+            }
+        }
+
+        // Pending exclude-start indicator (crimson dashed line)
+        if (m_segments.HasPendingExcludeIn() && duration > 0.0) {
+            float mx = barPos.x + static_cast<float>(m_segments.GetPendingExcludeIn() / duration) * barWidth;
+            for (float y = barPos.y; y < barPos.y + barHeight; y += 6.0f * uiScale) {
+                float yEnd = std::min(y + 3.0f * uiScale, barPos.y + barHeight);
+                drawList->AddLine(ImVec2(mx, y), ImVec2(mx, yEnd),
+                                  fadeCol(220, 20, 60, 230), 2.0f * uiScale);
             }
         }
 
@@ -3514,11 +3614,56 @@ void App::Render() {
                            FormatTime(markIn, true, hours).c_str());
     }
 
+    if (m_segments.HasPendingExcludeIn()) {
+        bool hours = m_player.GetDuration() >= 3600.0;
+        ImGui::TextColored(ImVec4(0.86f, 0.08f, 0.24f, 1.0f), "Exclude Start: %s",
+                           FormatTime(m_segments.GetPendingExcludeIn(), true, hours).c_str());
+    }
+
     // Scrollable mark list — segments and frames interleaved by timestamp
     float bottomHeight = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 4;
     if (ImGui::BeginChild("##seglist", ImVec2(0, -bottomHeight), ImGuiChildFlags_None)) {
         const auto& segs = m_segments.GetSegments();
         const auto& frames = m_segments.GetFrames();
+        // Excluded sections: cut out of every export. Compact rows, crimson.
+        {
+            const auto& excls = m_segments.GetExclusions();
+            int removeExcl = -1;
+            bool hours = m_player.GetDuration() >= 3600.0;
+            for (int i = 0; i < static_cast<int>(excls.size()); i++) {
+                ImGui::PushID(static_cast<int>(excls[i].addSeq) + 1000000);
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImVec2 sq = ImGui::GetCursorScreenPos();
+                float sqSize = ImGui::GetTextLineHeight();
+                dl->AddRectFilled(sq, ImVec2(sq.x + sqSize, sq.y + sqSize), IM_COL32(220, 20, 60, 255));
+                ImGui::Dummy(ImVec2(sqSize, sqSize));
+                ImGui::SameLine();
+                ImGui::TextColored(ImVec4(0.86f, 0.08f, 0.24f, 1.0f), "Excluded");
+                ImGui::SameLine();
+                std::string a = FormatTime(excls[i].startSec, true, hours) + "##xs";
+                std::string b = FormatTime(excls[i].endSec, true, hours) + "##xe";
+                if (ImGui::SmallButton(a.c_str())) m_player.SeekTo(excls[i].startSec);
+                TooltipFor("Seek to this time");
+                ImGui::SameLine();
+                ImGui::Text("->");
+                ImGui::SameLine();
+                if (ImGui::SmallButton(b.c_str())) m_player.SeekTo(excls[i].endSec);
+                TooltipFor("Seek to this time");
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%.1fs cut)", excls[i].endSec - excls[i].startSec);
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.2f, 0.2f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.25f, 0.25f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.6f, 0.15f, 0.15f, 1.0f));
+                if (ImGui::SmallButton("X")) removeExcl = i;
+                ImGui::PopStyleColor(3);
+                TooltipFor("Delete this exclusion");
+                ImGui::PopID();
+            }
+            if (removeExcl >= 0) m_segments.RemoveExclusion(removeExcl);
+            if (!excls.empty()) ImGui::Separator();
+        }
+
         if (!segs.empty() || !frames.empty()) {
             struct Row { bool isFrame; int index; double t; uint64_t seq; };
             std::vector<Row> rows;
@@ -3830,6 +3975,7 @@ void App::Render() {
                 {"Mark In",              "I  or  ["},
                 {"Mark Out",             "O  or  ]"},
                 {"Mark Frame",           "P"},
+                {"Exclude start / end",  "X / C"},
                 {"Remove last mark",     kKeys.deleteName},
                 {"Add mark on timeline", std::string(kKeys.cmdName) + " + click (frame) / drag (segment)"},
                 {"Export",               std::string(kKeys.cmdName) + " + E"},
@@ -4235,7 +4381,8 @@ void App::Render() {
             ImGui::Spacing();
 
             // Validate: check for empty names and any checked
-            bool anyChecked = false;
+            const bool implicitWhole = segs.empty() && m_segments.GetExclusionCount() > 0;
+            bool anyChecked = implicitWhole;
             bool hasEmptyName = false;
             for (const Row& row : rows) {
                 if (!isChecked(row)) continue;
@@ -4244,6 +4391,16 @@ void App::Render() {
             }
             if (hasEmptyName)
                 ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "All marks must have a name.");
+            if (m_segments.GetExclusionCount() > 0) {
+                const int nx = m_segments.GetExclusionCount();
+                ImGui::TextColored(ImVec4(0.86f, 0.08f, 0.24f, 1.0f),
+                    implicitWhole
+                        ? "No segments marked: exporting the whole video with %d excluded section%s cut out."
+                        : "%d excluded section%s will be cut out of each segment.",
+                    nx, nx == 1 ? "" : "s");
+                TooltipFor("Stream-copy cuts resume at the next keyframe after an excluded section, "
+                           "so a little footage after each cut may be lost. GIF cuts are frame-exact.");
+            }
 
             auto triggerExport = [&]() {
                 // WYSIWYG: HDR re-encode exports use the operator the user is
@@ -4257,6 +4414,16 @@ void App::Render() {
                     if (!isChecked(row)) continue;
                     if (row.isFrame) m_pendingExport.frames.push_back(frames[row.index]);
                     else             m_pendingExport.segments.push_back(segs[row.index]);
+                }
+                m_pendingExport.exclusions = m_segments.GetExclusions();
+                m_pendingExport.wholeVideoDurationSec = m_player.GetDuration();
+                if (implicitWhole) {
+                    // No segments marked: the whole video, minus the exclusions.
+                    TimeRange whole;
+                    whole.startSec = 0.0;
+                    whole.endSec = m_player.GetDuration();
+                    whole.name = "cut";
+                    m_pendingExport.segments.push_back(whole);
                 }
                 m_pendingExport.outputPath = (std::filesystem::path(m_exportDir) / m_exportName).string();
 

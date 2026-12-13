@@ -151,7 +151,14 @@ if(APPLE)
             VERBATIM)
     endforeach()
 else()
-    set(_SHADER_EMBED_FORMATS "spv,dxbc")
+    # DXBC needs d3dcompiler, which only exists on Windows; Linux is Vulkan-only.
+    if(WIN32)
+        set(_SHADER_EMBED_FORMATS "spv,dxbc")
+        set(_SHADER_COMPILE_FORMATS spv dxbc)
+    else()
+        set(_SHADER_EMBED_FORMATS "spv")
+        set(_SHADER_COMPILE_FORMATS spv)
+    endif()
     find_program(SHADERCROSS_EXECUTABLE
         NAMES shadercross
         PATHS
@@ -169,7 +176,7 @@ else()
         else()
             set(_stagearg fragment)
         endif()
-        foreach(_fmt spv dxbc)
+        foreach(_fmt ${_SHADER_COMPILE_FORMATS})
             set(_blob "${_SHADER_BLOB_DIR}/${_shader}.${_fmt}")
             list(APPEND _SHADER_BLOBS "${_blob}")
             add_custom_command(OUTPUT "${_blob}"
